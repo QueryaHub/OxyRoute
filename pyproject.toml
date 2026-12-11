@@ -103,8 +103,13 @@ select = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-# Test modules deliberately import per-test (isolation, lazy heavy deps).
+# Test modules deliberately import per-test (isolation, lazy heavy deps);
+# new test subpackages inherit this exemption.
 "tests/**" = ["PLC0415"]
+# Bench script imports httpx lazily inside functions on purpose (kept off the
+# module top level so `--help`-style runs stay instant); it is outside RUFF_PATHS
+# today, and the exemption keeps lint green if those paths ever widen.
+"perf-test/bench_di_compare.py" = ["PLC0415"]
 
 [tool.ruff.format]
 quote-style = "double"
