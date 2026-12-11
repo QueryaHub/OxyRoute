@@ -2105,6 +2105,10 @@ async fn run_rsgi_websocket(
 
     impl Drop for ActiveWsGuard {
         fn drop(&mut self) {
+            // Runs without the GIL; safe because Py<T>::drop (pyo3 0.25) defers
+            // the decref to the GIL pool instead of acquiring the GIL here — do
+            // not call Python methods on the removed protocol in this body, or
+            // the GIL-under-state-lock inversion this PR fixes would return.
             self.state.read().active_websockets.lock().remove(&self.id);
         }
     }

@@ -383,6 +383,9 @@ def _ws_registration_stress_scenario() -> None:
     ``state.write()`` (``rebuild_snapshot`` needs the GIL to clone ``Py<PyAny>``
     handles). Pre-fix, the ws-registration worker held the ``AppState`` read lock
     while waiting for the GIL, so the hammer froze holding the GIL: AB-BA deadlock.
+    (AC2 mentions route compilation / DB connect; ``set_middleware`` exercises the
+    identical GIL -> ``state.write()`` path from a plain Python thread, same half
+    of the pair.)
     """
     app = App()
 
@@ -413,6 +416,10 @@ def _ws_registration_stress_scenario() -> None:
     finally:
         stop.set()
         hammer.join(timeout=5)
+        # A hammer-only deadlock is impossible (the write lock drains once all
+        # registrations finish), but assert it so a stuck hammer fails loudly
+        # instead of relying on the daemon thread not blocking subprocess exit.
+        assert not hammer.is_alive(), "hammer thread stuck"
 
 
 def test_ws_registration_deadlock_stress() -> None:
