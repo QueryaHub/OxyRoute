@@ -10,7 +10,11 @@ to Rust the same way Granian does at runtime.
 from __future__ import annotations
 
 import asyncio
+import subprocess
+import sys
+import threading
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -369,3 +373,71 @@ def test_websocket_origin_wildcard_allowed() -> None:
 
     assert invoked
     assert proto.closed_with == 1000
+
+
+def _ws_registration_stress_scenario() -> None:
+    """One full pass of the issue #287 stress scenario (executed in a subprocess).
+
+    Concurrent websocket registrations race against a background thread hammering
+    ``set_middleware`` — a GIL-holding pymethod that then blocks on
+    ``state.write()`` (``rebuild_snapshot`` needs the GIL to clone ``Py<PyAny>``
+    handles). Pre-fix, the ws-registration worker held the ``AppState`` read lock
+    while waiting for the GIL, so the hammer froze holding the GIL: AB-BA deadlock.
+    """
+    app = App()
+
+    @app.websocket("/ws/stress")
+    async def ws_stress(ws: WebSocket) -> None:
+        await ws.accept()
+        await ws.send_text("hi")
+        await ws.close()
+
+    stop = threading.Event()
+
+    def _hammer() -> None:
+        while not stop.is_set():
+            app.set_middleware(None)
+
+    async def _one() -> None:
+        proto = _MockProtocol()
+        await app.handle_rsgi(_WSScope(path="/ws/stress"), proto)
+        assert proto.closed_with == 1000
+
+    async def _inner() -> None:
+        await asyncio.gather(*(_one() for _ in range(25)))
+
+    hammer = threading.Thread(target=_hammer, daemon=True)
+    hammer.start()
+    try:
+        asyncio.run(_inner())
+    finally:
+        stop.set()
+        hammer.join(timeout=5)
+
+
+def test_ws_registration_deadlock_stress() -> None:
+    """Regression test for the AB-BA deadlock hazard in ws registration (issue #287).
+
+    Runs :func:`_ws_registration_stress_scenario` in a *subprocess*: on a
+    regression the frozen GIL holder would hang this test forever (a join/timeout
+    in-process cannot fire while another thread holds the GIL), so the subprocess
+    timeout converts the deadlock into a clean failure.
+    """
+    script = "\n".join(
+        [
+            "import sys",
+            f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})",
+            "from test_websocket_native import _ws_registration_stress_scenario",
+            "_ws_registration_stress_scenario()",
+        ]
+    )
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail("deadlock: websocket registration vs state.write() (issue #287)")
+    assert proc.returncode == 0, proc.stderr
