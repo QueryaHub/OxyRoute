@@ -99,7 +99,12 @@ select = [
     "B",
     "UP",
     "RUF",
+    "PLC0415",
 ]
+
+[tool.ruff.lint.per-file-ignores]
+# Test modules deliberately import per-test (isolation, lazy heavy deps).
+"tests/**" = ["PLC0415"]
 
 [tool.ruff.format]
 quote-style = "double"
