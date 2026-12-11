@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import time
 from collections.abc import Callable, Mapping, Sequence
 from types import SimpleNamespace
 from typing import Any, TypeVar
@@ -940,8 +941,6 @@ class App:
         (sync short-circuit for openapi / 404 / 405) or an awaitable (full async path).
         """
         if self.access_log_hook:
-            import time
-
             start = time.perf_counter_ns()
             p = _ProtocolWrapper(protocol)
             try:

@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any
 
 from oxyroute.exceptions import HTTPException
+from oxyroute.streaming import stream_done
 
 
 class StaticFiles:
@@ -61,14 +62,10 @@ class StaticFiles:
         if hasattr(protocol, "response_file"):
             # Rust fast path via tokio-fs
             protocol.response_file(200, headers, file_path)
-            from oxyroute.streaming import stream_done
-
             return stream_done()
         else:
             # Fallback for Python testing transports without response_file
             with open(file_path, "rb") as f:
                 body = f.read()
             protocol.response_bytes(200, headers, body)
-            from oxyroute.streaming import stream_done
-
             return stream_done()
