@@ -3,6 +3,7 @@ from __future__ import annotations
 import inspect
 import json
 import time
+import warnings
 from collections.abc import Callable, Mapping, Sequence
 from types import SimpleNamespace
 from typing import Any, TypeVar
@@ -438,8 +439,6 @@ class App:
         multiple middlewares instead of replacing what is already registered (issue #209).
         """
         if handler is not None and self._request_mw_count > 0:
-            import warnings
-
             warnings.warn(
                 f"set_middleware() is replacing {self._request_mw_count} already-registered "
                 "request middleware(s) (e.g. from add_middleware/apply_cors/apply_csrf). "
