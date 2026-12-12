@@ -2083,18 +2083,20 @@ async fn run_rsgi_websocket(
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
 
-    let ws_id = {
+    // Acquire the GIL *before* the `state.read()` lock (mandatory hierarchy from issue
+    // #205): this runs on a background Tokio worker thread without the GIL, and taking
+    // the read lock first would let another thread hold the GIL while blocked on
+    // `state.write()` — classic AB-BA deadlock (issue #287).
+    let ws_id = Python::with_gil(|py| {
         let st = state.read();
         let id = st
             .next_ws_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Python::with_gil(|py| {
-            st.active_websockets
-                .lock()
-                .insert(id, protocol.clone_ref(py));
-        });
+        st.active_websockets
+            .lock()
+            .insert(id, protocol.clone_ref(py));
         id
-    };
+    });
 
     struct ActiveWsGuard {
         state: Arc<RwLock<AppState>>,
@@ -2103,6 +2105,10 @@ async fn run_rsgi_websocket(
 
     impl Drop for ActiveWsGuard {
         fn drop(&mut self) {
+            // Runs without the GIL; safe because Py<T>::drop (pyo3 0.25) defers
+            // the decref to the GIL pool instead of acquiring the GIL here — do
+            // not call Python methods on the removed protocol in this body, or
+            // the GIL-under-state-lock inversion this PR fixes would return.
             self.state.read().active_websockets.lock().remove(&self.id);
         }
     }
