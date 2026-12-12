@@ -751,18 +751,21 @@ impl App {
     #[pyo3(signature = (exc_type, handler))]
     fn add_exception_handler(
         &self,
+        py: Python<'_>,
         exc_type: pyo3::Bound<'_, pyo3::types::PyType>,
         handler: Py<PyAny>,
     ) -> PyResult<()> {
+        // `iscoroutinefunction` introspection runs before the write lock: it is pure
+        // Python-side work that touches no shared state, so it must not hold off
+        // readers. Any introspection failure falls back to treating the handler as
+        // sync, preserving the previous `unwrap_or(false)` semantics.
+        let is_async = py
+            .import("inspect")
+            .and_then(|inspect| inspect.getattr("iscoroutinefunction"))
+            .and_then(|f| f.call1((&handler,)))
+            .and_then(|v| v.extract::<bool>())
+            .unwrap_or(false);
         let mut st = self.state.write();
-        let is_async = pyo3::Python::with_gil(|py| -> PyResult<bool> {
-            let inspect = py.import("inspect")?;
-            inspect
-                .getattr("iscoroutinefunction")?
-                .call1((&handler,))?
-                .extract::<bool>()
-        })
-        .unwrap_or(false);
         Arc::make_mut(&mut st.exception_handlers).push((exc_type.unbind(), handler, is_async));
         st.rebuild_snapshot();
         Ok(())
