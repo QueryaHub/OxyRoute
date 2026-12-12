@@ -55,11 +55,13 @@ class _ProtocolWrapper:
         status: int,
         headers: list[tuple[str, str]],
         file_path: str,
-        offset: int,
-        count: int,
+        start: int,
+        end: int,
     ) -> None:
+        # Granian 2.x RSGI semantics: ``end`` is the *exclusive* end offset
+        # (bytes ``[start, end)``); pass-through to the underlying protocol.
         self.status = status
-        self._inner.response_file_range(status, headers, file_path, offset, count)
+        self._inner.response_file_range(status, headers, file_path, start, end)
 
     def response_stream(self, status: int, headers: list[tuple[str, str]]) -> Any:
         self.status = status

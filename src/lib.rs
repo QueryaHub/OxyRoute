@@ -529,6 +529,7 @@ impl App {
         let path_params = all_path_param_names(&path);
         let reserved_names = [
             "query", "request", "scope", "proto", "protocol", "body", "form", "files", "claims",
+            "headers",
         ];
         let has_reserved = handler_param_names
             .iter()

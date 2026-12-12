@@ -1213,6 +1213,7 @@ pub async fn run_rsgi(
     let should_pass_files =
         read_form_body && (handler_varkw || handler_param_names.contains("files"));
     let should_pass_protocol = handler_varkw || handler_param_names.contains("protocol");
+    let should_pass_headers = handler_varkw || handler_param_names.contains("headers");
     let should_pass_body = !read_form_body && !body_bytes.is_empty() && !has_json_body;
     let has_dep_kwargs = dependencies.iter().enumerate().any(|(i, dep)| {
         dep_out.get(i).is_some() && (handler_varkw || handler_param_names.contains(&dep.name))
@@ -1225,7 +1226,8 @@ pub async fn run_rsgi(
         || should_pass_form
         || should_pass_files
         || should_pass_body
-        || should_pass_protocol;
+        || should_pass_protocol
+        || should_pass_headers;
     enum RunHandlerResult {
         Ok((PyObject, bool)),
         ValidationError(String),
@@ -1374,6 +1376,12 @@ pub async fn run_rsgi(
         }
         if should_pass_protocol {
             kwargs.set_item("protocol", protocol.bind(py))?;
+        }
+        if should_pass_headers {
+            // Pass the scope's request-header map through to the handler (issue #285:
+            // StaticFiles needs `Range`); same object `header_get_lax` reads from.
+            let h = scope.bind(py).getattr("headers")?;
+            kwargs.set_item("headers", h)?;
         }
         let res = handler.bind(py).call((), Some(&kwargs))?.unbind();
         Ok(RunHandlerResult::Ok((res, is_async)))

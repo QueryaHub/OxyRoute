@@ -49,7 +49,7 @@
 | Тема | Зазор | Комментарий |
 |------|--------|-------------|
 | **Sub-routers / `include_router`** | Частично | `APIRouter`, `App.include_router` — [routing](routing.md), [#46](https://github.com/QueryaHub/OxyRoute/issues/46). |
-| **`Mount` / static files** | Нет | Отдача `/static` из каталога — обычно отдельный слой (nginx) или Starlette StaticFiles. |
+| **`Mount` / static files** | Частично | `StaticFiles` + `app.mount`: `html`, `max_age`, single-range `206` / `416` (RFC 9110, issue #285); см. [usage](usage.md). Multi-range и streaming из каталога — нет. |
 | **Host-based routing** | Нет | |
 | **Глобальные exception handlers** | Частично | `HTTPException` → нужный статус/JSON (см. [handlers](handlers.md)); **нет** `register_exception_handler` / иерархии как в FastAPI — [#48](https://github.com/QueryaHub/OxyRoute/issues/48). |
 | **Middleware-цепочка** | Один хук | Нет порядка нескольких middleware и `on_request` / `on_response` как в ASGI-стеке. |
