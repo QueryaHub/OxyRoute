@@ -18,6 +18,7 @@ import threading
 from collections.abc import Callable
 from typing import Any
 
+import anyio
 import httpx
 
 _BLOCKING_LOOP_LOCAL = threading.local()
@@ -251,8 +252,6 @@ class _RsgiProtocol:
         )
 
     def response_file(self, status: int, headers: list, file: str) -> None:
-        import anyio
-
         async def _read_file() -> bytes:
             async with await anyio.open_file(file, "rb") as f:
                 return await f.read()
