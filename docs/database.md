@@ -107,6 +107,8 @@ async def shutdown():
 
 For large result sets, `DBQuery` streams row decoding directly from the PostgreSQL socket without accumulating unmanaged `PgRow` structs in Rust memory (issue #143).
 
+Decoding is GIL-batched (issue #271): rows are grouped into bounded batches — 64 rows, or `chunk_size` when set — and converted to Python dicts under a single GIL acquisition per batch. At most one batch is held in Rust memory at a time, so peak memory stays low while the per-row GIL cost is amortized.
+
 You can also pass `chunk_size` to group rows into batches (a list of row chunks `list[list[dict]]`):
 
 ```python
