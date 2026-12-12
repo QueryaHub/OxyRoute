@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
+from typing import Any
 
+import pytest
 from oxyroute.app import (
     App,
     Depends,
@@ -141,3 +144,40 @@ def test_norm_extra_openapi_params_combines_and_skips_malformed() -> None:
     ]
     assert _norm_extra_openapi_params(None, None, None) is None
     assert _norm_extra_openapi_params([], [], []) is None
+
+
+def test_body_param_extraction_narrowed_exception_handling() -> None:
+    # The Rust side of add_route also calls inspect.signature(handler), so the
+    # handler must survive Rust introspection; the exception is raised on
+    # Python-side body-param extraction, when ``param.annotation`` is read.
+    def _param_cls(exc: type[Exception]) -> type[inspect.Parameter]:
+        class P(inspect.Parameter):
+            @property
+            def annotation(self) -> Any:
+                raise exc("boom")
+
+        return P
+
+    class Handler:
+        __name__ = "handler"
+
+        def __call__(self, payload: str) -> str:
+            return "ok"
+
+    def _handler(exc_cls: type[Exception]) -> Handler:
+        h = Handler()
+        h.__signature__ = inspect.Signature(
+            [_param_cls(exc_cls)("payload", inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+        )
+        return h
+
+    app = App()
+    # Errors inside the narrowed tuple are swallowed: registration succeeds with
+    # the default body param name.
+    for exc_cls in (AttributeError, TypeError, ValueError):
+        h = _handler(exc_cls)
+        registered = app.get(f"/ok/{exc_cls.__name__}")(h)
+        assert registered is h
+    # Anything outside (AttributeError, TypeError, ValueError) now surfaces.
+    with pytest.raises(KeyError):
+        app.get("/boom")(_handler(KeyError))

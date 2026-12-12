@@ -843,7 +843,9 @@ class App:
                                 if p_name not in reserved_names and not p_name.startswith("*"):
                                     body_param_name = p_name
                                     break
-                except Exception:
+                except (AttributeError, TypeError, ValueError):
+                    # Signature inspection is best-effort: builtins/objects without a
+                    # introspectable signature fall back to the default body param.
                     pass
 
             rj = read_json_body
