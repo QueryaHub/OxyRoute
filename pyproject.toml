@@ -65,6 +65,7 @@ dev = [
     "oxyjwt>=0.7.0",
     "pydantic>=2",
     "ruff>=0.8",
+    "hypothesis>=6.168.5",
 ]
 # Hello-world RPS compare vs FastAPI (see perf-test/bench_hello.sh); not required for library use.
 bench = [
