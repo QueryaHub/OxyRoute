@@ -706,7 +706,10 @@ def granian_disconnect_e2e(
     Terminates the server and returns its combined stdout+stderr log so the
     caller can assert no unhandled traceback was emitted.
     """
-    with tempfile.TemporaryDirectory() as d:
+    # `ignore_cleanup_errors`: on Windows the granian worker inherits the log
+    # file handles and may still hold them at teardown, which would otherwise
+    # fail the temp-dir cleanup with WinError 32.
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
         marker = os.path.join(d, "cleanup.txt")
         app_file = os.path.join(d, f"{module_name}.py")
         with open(app_file, "w", encoding="utf-8") as fh:
@@ -766,5 +769,8 @@ def granian_disconnect_e2e(
                     except subprocess.TimeoutExpired:
                         proc.kill()
                         proc.wait(timeout=5)
+        # Let a lingering granian worker exit so its final log lines are
+        # flushed (and the log file becomes deletable on Windows).
+        time.sleep(0.2)
         with open(log_path, encoding="utf-8") as fh:
             return fh.read()
