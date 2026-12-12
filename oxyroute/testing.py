@@ -7,6 +7,11 @@ production package remains free of ASGI.
 
 Use :func:`build_test_app` (or :func:`asgi_test_app`) on an :class:`oxyroute.App`
 instance to obtain an ASGI 3 callable that proxies into the native RSGI dispatch path.
+
+The module also carries the small helpers used by the streaming disconnect chaos
+tests (issue #283): :class:`ChaosStream` / :class:`ChaosProtocol` drive the RSGI
+``response_stream`` path in-process, while :func:`granian_disconnect_e2e` performs
+the same chaos run against a real Granian server subprocess.
 """
 
 from __future__ import annotations
@@ -14,7 +19,13 @@ from __future__ import annotations
 import asyncio
 import inspect
 import os
+import socket
+import subprocess
+import sys
+import tempfile
 import threading
+import time
+import warnings
 from collections.abc import Callable
 from typing import Any
 
@@ -483,3 +494,277 @@ class TestClient(httpx.Client):
                 self._run_sync(dele)
         self.close()
         super().__exit__(exc_type, exc_value, traceback)
+
+
+# ---------------------------------------------------------------------------
+# Chaos helpers: client disconnect during streaming responses (issue #283)
+# ---------------------------------------------------------------------------
+
+
+class ChaosStream:
+    """Stub of Granian's RSGI response stream that breaks mid-write.
+
+    Once ``disconnect_after`` chunks have been written, further sends behave as
+    configured by ``mode``:
+
+    - ``"pipe"`` raises :exc:`BrokenPipeError` — the server discovers the client
+      is gone mid-write;
+    - ``"block"`` sets :attr:`blocked` and then never returns — a stalled client;
+      the test cancels the request task around it.
+
+    ``disconnect_after=None`` never breaks: every chunk is accepted.
+    """
+
+    def __init__(self, *, disconnect_after: int | None = None, mode: str = "pipe") -> None:
+        if mode not in ("pipe", "block"):
+            raise ValueError("mode must be 'pipe' or 'block'")
+        self.disconnect_after = disconnect_after
+        self.mode = mode
+        self.sent: list[str | bytes] = []
+        self.blocked = asyncio.Event()
+
+    async def _write(self, chunk: str | bytes) -> None:
+        if self.disconnect_after is not None and len(self.sent) >= self.disconnect_after:
+            if self.mode == "pipe":
+                raise BrokenPipeError(32, "Broken pipe")
+            self.blocked.set()
+            await asyncio.get_running_loop().create_future()  # blocks until cancelled
+        self.sent.append(chunk)
+
+    async def send_bytes(self, data: bytes) -> None:
+        await self._write(bytes(data))
+
+    async def send_str(self, data: str) -> None:
+        await self._write(data)
+
+
+class ChaosProtocol:
+    """Minimal RSGI protocol stub exposing ``response_stream`` (Granian-style).
+
+    Drives the incremental streaming path of :func:`oxyroute.stream_text`,
+    :func:`oxyroute.stream_bytes`, :func:`oxyroute.stream_jsonl` and
+    :func:`oxyroute.send_sse` without a real server. ``response_str`` /
+    ``response_bytes`` / ``response_empty`` record the *late* sends — the native
+    dispatch's 500 fallback issued when a handler raises mid-stream.
+    """
+
+    def __init__(self, *, disconnect_after: int | None = None, mode: str = "pipe") -> None:
+        self.stream = ChaosStream(disconnect_after=disconnect_after, mode=mode)
+        self.stream_args: tuple[int, list[tuple[str, str]]] | None = None
+        self.late: list[tuple[int, object]] = []
+
+    def response_stream(self, status: int, headers: list[tuple[str, str]]) -> ChaosStream:
+        self.stream_args = (status, headers)
+        return self.stream
+
+    def response_str(self, status: int, headers: list[tuple[str, str]], body: str) -> None:
+        self.late.append((status, body))
+
+    def response_bytes(self, status: int, headers: list[tuple[str, str]], body: bytes) -> None:
+        self.late.append((status, bytes(body)))
+
+    def response_empty(self, status: int, headers: list[tuple[str, str]]) -> None:
+        self.late.append((status, b""))
+
+
+def chaos_scope(path: str = "/chaos", method: str = "GET") -> _RsgiScope:
+    """Minimal RSGI HTTP scope for driving :meth:`oxyroute.App.handle_rsgi` directly."""
+    return _RsgiScope("http", method, path, "", _HeaderView({}))
+
+
+async def drive_rsgi(app: Any, scope: Any, protocol: Any, *, timeout: float | None = None) -> None:
+    """Run ``app.handle_rsgi(scope, protocol)`` to completion.
+
+    The native dispatch may short-circuit synchronously (returning ``None``);
+    otherwise the returned coroutine is awaited, optionally guarded by a
+    wall-clock ``timeout`` so a hang fails the test instead of blocking CI.
+    """
+    out = app.handle_rsgi(scope, protocol)
+    if out is None or not inspect.isawaitable(out):
+        return
+    if timeout is None:
+        await out
+    else:
+        await asyncio.wait_for(out, timeout=timeout)
+
+
+async def cancel_and_join(task: asyncio.Task, *, timeout: float = 5.0) -> None:
+    """Cancel a request task and let orphaned inner tasks settle.
+
+    ``pyo3-async-runtimes`` bridges the Python handler coroutine through an inner
+    task; cancelling the outer request task drops the bridge but leaves that
+    inner task suspended on the stalled stream write. Cancelling the leftovers
+    unwinds the generator chain deterministically, so its ``finally`` cleanup
+    runs (via the event loop's async-generator finalizer) instead of waiting
+    for the garbage collector.
+    """
+    task.cancel()
+    try:
+        await asyncio.wait_for(task, timeout=timeout)
+    except asyncio.CancelledError:
+        pass  # expected: the cancellation reaches the request task
+    orphans = [t for t in asyncio.all_tasks() if t is not asyncio.current_task() and not t.done()]
+    for t in orphans:
+        t.cancel()
+    if orphans:
+        await asyncio.wait(orphans, timeout=timeout)
+
+
+async def wait_until(
+    predicate: Callable[[], bool], *, timeout: float = 2.0, interval: float = 0.01
+) -> bool:
+    """Poll ``predicate`` until truthy or the wall-clock ``timeout`` expires."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while not predicate():
+        if loop.time() >= deadline:
+            return False
+        await asyncio.sleep(interval)
+    return True
+
+
+def run_chaos(coro: Any) -> None:
+    """``asyncio.run(coro)`` for chaos tests, asserting the run leaves no noise.
+
+    Fails on loop exception-handler events (e.g. ``Task was destroyed but it is
+    pending!`` — orphan tasks) or ``RuntimeWarning``s (e.g. never-awaited
+    coroutines), which is how orphaned tasks/generators surface.
+    """
+    loop_errs: list[Any] = []
+    caught: list[Any] = []
+
+    async def _run() -> None:
+        loop = asyncio.get_running_loop()
+        prev = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _loop, ctx: loop_errs.append(ctx))
+        try:
+            await coro
+        finally:
+            loop.set_exception_handler(prev)
+
+    with warnings.catch_warnings(record=True) as wlist:
+        warnings.simplefilter("always")
+        asyncio.run(_run())
+        caught.extend(wlist)
+    assert loop_errs == [], f"loop exception handler fired: {loop_errs}"
+    noisy = [str(w.message) for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert noisy == [], f"orphan task / pending generator noise: {noisy}"
+
+
+def _granian_wait_ready(
+    proc: subprocess.Popen[str], port: int, ready_path: str, timeout: float
+) -> None:
+    deadline = time.monotonic() + timeout
+    last_err: str | None = None
+    while time.monotonic() < deadline:
+        time.sleep(0.05)
+        try:
+            with httpx.Client(timeout=1.0) as client:
+                resp = client.get(f"http://127.0.0.1:{port}{ready_path}")
+            if resp.status_code == 200:
+                return
+        except (httpx.HTTPError, OSError) as exc:
+            last_err = str(exc)
+        if proc.poll() is not None:
+            raise AssertionError(f"granian exited early: code={proc.returncode}")
+    raise AssertionError(f"granian did not become ready (last={last_err!r})")
+
+
+def _granian_wait_marker(marker: str, timeout: float) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if os.path.exists(marker):
+            with open(marker, encoding="utf-8") as fh:
+                if "finally" in fh.read():
+                    return
+        time.sleep(0.05)
+    raise AssertionError("generator cleanup marker never appeared (hung generator?)")
+
+
+def granian_disconnect_e2e(
+    module_src_template: str,
+    *,
+    client_path: str,
+    min_bytes: int,
+    module_name: str = "e2e_chaos_app",
+    ready_path: str = "/health",
+    startup_timeout: float = 20.0,
+    marker_timeout: float = 15.0,
+) -> str:
+    """End-to-end chaos run against a real Granian server subprocess.
+
+    Writes ``module_src_template.format(marker=<cleanup file>)`` into a temp
+    directory and starts ``granian <module_name>:app --interface rsgi
+    --workers 1``. Once ``GET ready_path`` answers, opens a raw TCP connection to
+    ``client_path``, reads ``min_bytes`` of the response and closes the socket
+    mid-stream, then asserts inside the driver:
+
+    1. the server-side generator's ``finally`` cleanup ran (the template's
+       ``MARKER`` file gains a ``finally`` line within ``marker_timeout``);
+    2. the app still serves ``GET ready_path`` after the disconnect.
+
+    Terminates the server and returns its combined stdout+stderr log so the
+    caller can assert no unhandled traceback was emitted.
+    """
+    with tempfile.TemporaryDirectory() as d:
+        marker = os.path.join(d, "cleanup.txt")
+        app_file = os.path.join(d, f"{module_name}.py")
+        with open(app_file, "w", encoding="utf-8") as fh:
+            fh.write(module_src_template.format(marker=marker))
+
+        probe = socket.socket()
+        probe.bind(("127.0.0.1", 0))
+        port: int = probe.getsockname()[1]
+        probe.close()
+
+        env = os.environ.copy()
+        env["PYTHONPATH"] = d
+        cmd = [
+            sys.executable,
+            "-m",
+            "granian",
+            f"{module_name}:app",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--interface",
+            "rsgi",
+            "--workers",
+            "1",
+        ]
+        log_path = os.path.join(d, "granian.log")
+        with open(log_path, "w+", encoding="utf-8") as lf:
+            proc = subprocess.Popen(cmd, env=env, cwd=d, stdout=lf, stderr=lf, text=True)
+            try:
+                _granian_wait_ready(proc, port, ready_path, startup_timeout)
+
+                # Read part of the stream, then close the connection mid-flight.
+                sock = socket.create_connection(("127.0.0.1", port), timeout=10.0)
+                try:
+                    sock.sendall(f"GET {client_path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".encode())
+                    received = 0
+                    while received < min_bytes:
+                        data = sock.recv(65536)
+                        if not data:
+                            break  # server finished or closed before our fill
+                        received += len(data)
+                finally:
+                    sock.close()
+
+                _granian_wait_marker(marker, marker_timeout)
+
+                with httpx.Client(timeout=2.0) as client:
+                    resp = client.get(f"http://127.0.0.1:{port}{ready_path}")
+                if resp.status_code != 200:
+                    raise AssertionError(f"health check after disconnect: {resp.status_code}")
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5)
+        with open(log_path, encoding="utf-8") as fh:
+            return fh.read()
