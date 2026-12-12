@@ -107,6 +107,44 @@ def _norm_type_to_schema(t: Any) -> dict[str, Any]:
     return {"type": "string"}
 
 
+def _norm_single_param(spec: str | Mapping[str, Any], location: str) -> dict[str, Any]:
+    """Parse one ``str``/``Mapping`` parameter spec into an OpenAPI parameter dict.
+
+    A plain string becomes an optional ``string`` parameter in ``location``. A dict
+    spec is copied and defaulted in place: ``in`` to ``location``, ``required`` to
+    ``False``, and a bare ``type`` key is folded into ``schema`` (``schema`` then
+    defaults to ``{"type": "string"}`` when still absent).
+    """
+    if isinstance(spec, str):
+        return {"name": spec, "in": location, "required": False, "schema": {"type": "string"}}
+    d = dict(spec)
+    d.setdefault("in", location)
+    d.setdefault("required", False)
+    if "schema" not in d and "type" in d:
+        d["schema"] = {"type": d.pop("type")}
+    elif "schema" not in d:
+        d["schema"] = {"type": "string"}
+    return d
+
+
+def _norm_query_params_mapping(mapping: Mapping[Any, Any], location: str) -> list[dict[str, Any]]:
+    """Convert a ``{name: python-type}`` mapping into OpenAPI parameter dicts.
+
+    Each key becomes the parameter name in ``location`` (used for both ``query``
+    and ``header`` specs); its value maps to a schema via :func:`_norm_type_to_schema`.
+    All parameters are optional.
+    """
+    return [
+        {
+            "name": str(k),
+            "in": location,
+            "required": False,
+            "schema": _norm_type_to_schema(v),
+        }
+        for k, v in mapping.items()
+    ]
+
+
 def _norm_extra_openapi_params(
     parameters: list[Mapping[str, Any]] | None,
     query_params: list[str | Mapping[str, Any]] | Mapping[str, Any] | None,
@@ -114,70 +152,21 @@ def _norm_extra_openapi_params(
 ) -> list[dict[str, Any]] | None:
     res: list[dict[str, Any]] = []
     if parameters:
-        for p in parameters:
-            res.append(dict(p))
+        res.extend(dict(p) for p in parameters)
     if query_params:
         if isinstance(query_params, Mapping):
-            for k, v in query_params.items():
-                res.append(
-                    {
-                        "name": str(k),
-                        "in": "query",
-                        "required": False,
-                        "schema": _norm_type_to_schema(v),
-                    }
-                )
+            res.extend(_norm_query_params_mapping(query_params, "query"))
         elif isinstance(query_params, list):
             for item in query_params:
-                if isinstance(item, str):
-                    res.append(
-                        {
-                            "name": item,
-                            "in": "query",
-                            "required": False,
-                            "schema": {"type": "string"},
-                        }
-                    )
-                elif isinstance(item, Mapping):
-                    d = dict(item)
-                    d.setdefault("in", "query")
-                    d.setdefault("required", False)
-                    if "schema" not in d and "type" in d:
-                        d["schema"] = {"type": d.pop("type")}
-                    elif "schema" not in d:
-                        d["schema"] = {"type": "string"}
-                    res.append(d)
+                if isinstance(item, (str, Mapping)):
+                    res.append(_norm_single_param(item, "query"))
     if header_params:
         if isinstance(header_params, Mapping):
-            for k, v in header_params.items():
-                res.append(
-                    {
-                        "name": str(k),
-                        "in": "header",
-                        "required": False,
-                        "schema": _norm_type_to_schema(v),
-                    }
-                )
+            res.extend(_norm_query_params_mapping(header_params, "header"))
         elif isinstance(header_params, list):
             for item in header_params:
-                if isinstance(item, str):
-                    res.append(
-                        {
-                            "name": item,
-                            "in": "header",
-                            "required": False,
-                            "schema": {"type": "string"},
-                        }
-                    )
-                elif isinstance(item, Mapping):
-                    d = dict(item)
-                    d.setdefault("in", "header")
-                    d.setdefault("required", False)
-                    if "schema" not in d and "type" in d:
-                        d["schema"] = {"type": d.pop("type")}
-                    elif "schema" not in d:
-                        d["schema"] = {"type": "string"}
-                    res.append(d)
+                if isinstance(item, (str, Mapping)):
+                    res.append(_norm_single_param(item, "header"))
     return res if res else None
 
 
