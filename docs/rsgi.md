@@ -34,6 +34,30 @@ The framework’s sync **`__rsgi_init__(loop)`** / **`__rsgi_del__(loop)`** call
 
 **Warning:** Do not override `__rsgi_init__` as `async def`. Under Granian the coroutine is never awaited (`coroutine was never awaited`), so pools never open. Override **`on_startup`** / **`on_shutdown`** instead.
 
+### `lifespan` context manager (FastAPI style)
+
+Prefer composition over subclassing: pass an `@asynccontextmanager` factory to `App(lifespan=...)`.
+
+```python
+from contextlib import asynccontextmanager
+
+from oxyroute import App
+
+
+@asynccontextmanager
+async def lifespan(app):
+    app.state.pool = await create_pool()  # startup: init connections, caches, …
+    yield
+    await app.state.pool.close()  # shutdown: close resources
+
+
+app = App(lifespan=lifespan)
+```
+
+The factory is called with the **app instance** at worker startup; a zero-argument factory (`async def lifespan():`) is also accepted (the arity is detected via `inspect.signature`). The context manager is entered in `__rsgi_init__` **after** `on_startup`, and exited (`__aexit__(None, None, None)`) in `__rsgi_del__` **before** `on_shutdown` — reverse (LIFO) order, so teardown can still use what startup set up.
+
+Exceptions: a raising `__aenter__` **propagates at startup** (fail fast — the worker does not serve requests). A raising `__aexit__` is **logged** (via the `oxyroute.app` logger) and does not abort teardown; `on_shutdown` still runs. `TestClient` runs both hooks on `with`, so tests can assert startup/shutdown side effects.
+
 Every `App` exposes **`app.state`**, a `types.SimpleNamespace` for attaching **per-process** objects. Use it in `on_startup` (or a factory) instead of ad hoc attributes on `self` if you want a single obvious place for shared services; it is the same not-shared-across-processes story as any other in-memory `App` data.
 
 ### Workers and shared state (Granian)
