@@ -430,6 +430,10 @@ class TestClient(httpx.Client):
     thread so it can be used in fully synchronous tests.
     """
 
+    # Not a test class despite the Test* name: stop pytest from trying to
+    # collect it (it defines __init__, so it would emit a PytestCollectionWarning).
+    __test__ = False
+
     def __init__(self, app: Any, base_url: str = "http://testserver", **kwargs: Any) -> None:
         self.app = app
         self._loop = asyncio.new_event_loop()

@@ -83,6 +83,11 @@ testpaths = ["tests"]
 markers = [
     "bench: optional wrk load test; run with OXYROUTE_BENCH=1 and pip install -e .[bench]",
 ]
+# Regression guard for #267: if TestClient.__test__ = False is ever removed,
+# pytest's PytestCollectionWarning must fail CI instead of silently reappearing.
+filterwarnings = [
+    "error::pytest.PytestCollectionWarning",
+]
 
 [tool.ruff]
 line-length = 100
