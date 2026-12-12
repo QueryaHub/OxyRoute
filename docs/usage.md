@@ -492,8 +492,33 @@ or `body_schema=` on `post`, `put`, and `patch` routes.
 
 ## Lifespan and per-worker state
 
-Subclass `App` and override **`on_startup` / `on_shutdown`** (Granian calls sync
-`__rsgi_init__(loop)` with a non-running loop — do not use `async def __rsgi_init__`):
+Pass an `@asynccontextmanager` **`lifespan`** factory to `App` (FastAPI style); it is
+entered at worker startup and exited at shutdown:
+
+```python
+from contextlib import asynccontextmanager
+
+from oxyroute import App
+
+
+@asynccontextmanager
+async def lifespan(app):
+    app.state.pool = await create_pool()  # startup
+    yield
+    await app.state.pool.close()  # shutdown
+
+
+app = App(lifespan=lifespan)
+```
+
+The factory receives the app instance (a zero-argument factory is also accepted).
+When combined with subclass hooks, the order is LIFO: `on_startup` → lifespan enter;
+lifespan exit → `on_shutdown`. A raising `__aenter__` fails startup; a raising
+`__aexit__` is logged, not re-raised.
+
+Alternatively, subclass `App` and override **`on_startup` / `on_shutdown`** (Granian
+calls sync `__rsgi_init__(loop)` with a non-running loop — do not use
+`async def __rsgi_init__`):
 
 ```python
 from oxyroute import App

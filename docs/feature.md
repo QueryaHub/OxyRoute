@@ -72,7 +72,7 @@
 
 | Тема | Зазор | Комментарий |
 |------|--------|-------------|
-| **Встроенный `app.state` / lifespan** | Частично | `App.state` (`SimpleNamespace`), хуки `__rsgi_init__` / `__rsgi_del__`, пример `examples/rsgi_lifespan_app.py` — закрыто в [#18](https://github.com/QueryaHub/OxyRoute/issues/18). |
+| **Встроенный `app.state` / lifespan** | Нет | `App.state` (`SimpleNamespace`), хуки `__rsgi_init__` / `__rsgi_del__` ([#18](https://github.com/QueryaHub/OxyRoute/issues/18)) и `App(lifespan=...)` — `@asynccontextmanager`-фабрика в стиле FastAPI ([#278](https://github.com/QueryaHub/OxyRoute/issues/278)); пример `examples/rsgi_lifespan_app.py`. |
 | **Сессии (signed cookie, server-side)** | Нет | |
 | **Кэш глобальных настроек** | Нет | Нет первого класса для config. |
 

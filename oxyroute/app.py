@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import logging
 import time
 import warnings
 from collections.abc import Callable, Mapping, Sequence
@@ -12,6 +13,8 @@ from . import _oxyroute
 from .docs_ui import docs_html, normalize_docs_ui
 from .response import Response
 from .router import APIRouter, join_path
+
+logger = logging.getLogger(__name__)
 
 F = TypeVar("F", bound=Callable[..., Any])
 Dep = Callable[..., Any] | _oxyroute.PyDepends
@@ -186,6 +189,31 @@ def Depends(call: Callable[..., Any]) -> _oxyroute.PyDepends:
     return _oxyroute.PyDepends(call)
 
 
+def _make_lifespan_cm(lifespan: Any, app: App) -> Any:
+    """
+    Instantiate the ``lifespan`` async context manager for ``app``.
+
+    FastAPI style: call the factory with the app instance (``async def lifespan(app):``).
+    A zero-positional-argument factory (``async def lifespan():``) is also supported;
+    the arity is detected via ``inspect.signature``. A non-callable that already is an
+    async context manager is passed through unchanged.
+    """
+    if not callable(lifespan):
+        return lifespan
+    positional = 1
+    try:
+        sig = inspect.signature(lifespan)
+        positional = sum(
+            1
+            for p in sig.parameters.values()
+            if p.kind
+            in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        )
+    except (TypeError, ValueError):
+        pass
+    return lifespan(app) if positional >= 1 else lifespan()
+
+
 class App:
     """
     Application object: pass a module instance to Granian, e.g.
@@ -193,8 +221,25 @@ class App:
     the legacy ASGI bridge was removed in v0.3.0.
 
     ``state`` is an empty ``types.SimpleNamespace`` for per-process data; set fields in
-    ``on_startup`` / ``__rsgi_init__`` or a factory, or on a subclass. In-memory data is
-    not shared across Granian worker processes.
+    ``on_startup`` / ``__rsgi_init__`` / a ``lifespan`` context manager or a factory, or on
+    a subclass. In-memory data is not shared across Granian worker processes.
+
+    ``lifespan`` is an optional async-context-manager factory (FastAPI style)::
+
+        @asynccontextmanager
+        async def lifespan(app: App):
+            app.state.pool = await create_pool()
+            yield
+            await app.state.pool.close()
+
+
+        app = App(lifespan=lifespan)
+
+    The factory is called with the app instance; a zero-argument factory
+    (``async def lifespan():``) is also accepted. It is entered in ``__rsgi_init__``
+    **after** :meth:`on_startup` and exited in ``__rsgi_del__`` **before**
+    :meth:`on_shutdown` (LIFO). A raising ``__aenter__`` propagates at startup
+    (fail fast); a raising ``__aexit__`` is logged, not re-raised.
     """
 
     def __init__(
@@ -209,6 +254,7 @@ class App:
         openapi_servers: list[Mapping[str, Any]] | None = None,
         access_log_hook: Callable[[Any, int, float, str], None] | None = None,
         max_concurrency: int | None = None,
+        lifespan: Callable[..., Any] | None = None,
     ) -> None:
         self._app = _oxyroute.App(include_openapi=include_openapi)
         self._app.set_openapi_title(title)
@@ -218,8 +264,12 @@ class App:
             self._app.set_max_concurrency(max_concurrency)
         self.title = title
         self.access_log_hook = access_log_hook
-        # Per-process mutable bag for ``on_startup`` / factory setup (DB pool, clients, …).
+        # Per-process mutable bag for ``on_startup`` / lifespan / factory setup (DB pool, …).
         self.state: SimpleNamespace = SimpleNamespace()
+        # Async-context-manager factory entered in ``__rsgi_init__`` / exited in ``__rsgi_del__``.
+        self._lifespan_factory = lifespan
+        self._lifespan_cm: Any = None
+        self._lifespan_entered: bool = False
         self._docs_ui: str | None = normalize_docs_ui(docs_ui)
         self._docs_mounted: bool = False
         # Tracks request-middleware count so `set_middleware` can warn before it silently
@@ -919,20 +969,50 @@ class App:
         self.shutdown_websockets(1001)
         await self.close_database()
 
+    async def _lifespan_startup(self) -> None:
+        """
+        Run ``on_startup``, then enter the optional ``lifespan`` context manager.
+
+        An exception from ``__aenter__`` propagates — worker startup fails fast.
+        """
+        await self.on_startup()
+        factory = self._lifespan_factory
+        if factory is None:
+            return
+        cm = _make_lifespan_cm(factory, self)
+        self._lifespan_cm = cm
+        await cm.__aenter__()
+        self._lifespan_entered = True
+
+    async def _lifespan_shutdown(self) -> None:
+        """
+        Exit the ``lifespan`` context manager (if it was entered), then run ``on_shutdown``
+        — the reverse (LIFO) order of startup. An exception from ``__aexit__`` is logged,
+        not re-raised: teardown still runs ``on_shutdown``.
+        """
+        cm = self._lifespan_cm
+        if cm is not None and self._lifespan_entered:
+            try:
+                await cm.__aexit__(None, None, None)
+            except Exception:
+                logger.exception("lifespan context manager __aexit__ failed")
+        await self.on_shutdown()
+
     def __rsgi_init__(self, loop: Any | None = None, *args: Any, **kwargs: Any) -> Any:
         """
         RSGI worker startup (Granian-compatible).
 
         Granian invokes this as a **sync** method with the worker ``loop`` (not running)
         and expects ``loop.run_until_complete(...)``. Prefer overriding :meth:`on_startup`
-        instead of this method. When called with no ``loop`` (tests), returns the
-        ``on_startup`` coroutine for the caller to await.
+        or passing a ``lifespan`` context manager instead of this method. When called
+        with no ``loop`` (tests), returns the startup coroutine (``on_startup`` + lifespan
+        enter) for the caller to await.
         """
-        return self._run_lifespan(self.on_startup(), loop)
+        return self._run_lifespan(self._lifespan_startup(), loop)
 
     def __rsgi_del__(self, loop: Any | None = None, *args: Any, **kwargs: Any) -> Any:
-        """RSGI worker teardown; see :meth:`__rsgi_init__` / :meth:`on_shutdown`."""
-        return self._run_lifespan(self.on_shutdown(), loop)
+        """RSGI worker teardown; see :meth:`__rsgi_init__` / :meth:`on_shutdown` / ``lifespan``."""
+        return self._run_lifespan(self._lifespan_shutdown(), loop)
 
     async def __rsgi__(self, scope: Any, protocol: Any) -> Any:
         """
