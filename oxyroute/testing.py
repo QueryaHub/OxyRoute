@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -681,6 +682,26 @@ def _granian_wait_marker(marker: str, timeout: float) -> None:
     raise AssertionError("generator cleanup marker never appeared (hung generator?)")
 
 
+def _rmtree_best_effort(path: str, *, timeout: float = 3.0) -> None:
+    """``shutil.rmtree`` with bounded retries for the granian temp dir.
+
+    On Windows a granian worker that outlives its master keeps the log-file
+    handle open, so the directory cannot be removed immediately — and
+    ``TemporaryDirectory``'s 3.10-era cleanup recurses forever on exactly that
+    ``PermissionError``. Retrying briefly converges once the worker exits;
+    giving up after ``timeout`` just leaves the dir for the OS to reclaim.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            shutil.rmtree(path)
+            return
+        except OSError:
+            if time.monotonic() >= deadline:
+                return
+            time.sleep(0.1)
+
+
 def granian_disconnect_e2e(
     module_src_template: str,
     *,
@@ -703,13 +724,13 @@ def granian_disconnect_e2e(
        ``MARKER`` file gains a ``finally`` line within ``marker_timeout``);
     2. the app still serves ``GET ready_path`` after the disconnect.
 
-    Terminates the server and returns its combined stdout+stderr log so the
-    caller can assert no unhandled traceback was emitted.
+    Terminates the server (whole process tree on Windows, where ``terminate()``
+    would otherwise orphan the worker holding the log file) and returns its
+    combined stdout+stderr log so the caller can assert no unhandled traceback
+    was emitted.
     """
-    # `ignore_cleanup_errors`: on Windows the granian worker inherits the log
-    # file handles and may still hold them at teardown, which would otherwise
-    # fail the temp-dir cleanup with WinError 32.
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+    d = tempfile.mkdtemp()
+    try:
         marker = os.path.join(d, "cleanup.txt")
         app_file = os.path.join(d, f"{module_name}.py")
         with open(app_file, "w", encoding="utf-8") as fh:
@@ -762,7 +783,20 @@ def granian_disconnect_e2e(
                 if resp.status_code != 200:
                     raise AssertionError(f"health check after disconnect: {resp.status_code}")
             finally:
-                if proc.poll() is None:
+                if os.name == "nt":
+                    # Windows has no SIGTERM: ``terminate()`` kills only the
+                    # master and orphans the worker, which keeps the log-file
+                    # handle open and blocks temp-dir cleanup. Kill the tree.
+                    subprocess.run(
+                        ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                        capture_output=True,
+                    )
+                    try:
+                        proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                elif proc.poll() is None:
                     proc.terminate()
                     try:
                         proc.wait(timeout=10)
@@ -774,3 +808,5 @@ def granian_disconnect_e2e(
         time.sleep(0.2)
         with open(log_path, encoding="utf-8") as fh:
             return fh.read()
+    finally:
+        _rmtree_best_effort(d)
