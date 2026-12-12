@@ -45,6 +45,7 @@ All helpers require the `protocol` argument and an iterable or async iterable of
 - On RSGI servers supporting `response_stream` (like Granian), chunks are sent incrementally.
 - Awaiting the streaming helpers automatically respects TCP backpressure. If the client is slow to read, Granian pauses the underlying stream, causing `await stream.send_bytes(...)` to block, which in turn pauses your async generator.
 - On transports without streaming support (e.g., the integrated test client or ASGI bridging), OxyRoute falls back to buffering all chunks into memory and returning a single response.
+- If the client disconnects mid-stream, the pending `await stream.send_*(...)` is cancelled or raises, the async generator's `finally` cleanup block still runs, and the server logs no unhandled traceback. The disconnect chaos tests in `tests/test_streaming.py` and `tests/test_sse.py` pin this behavior.
 
 ## Caveats
 
