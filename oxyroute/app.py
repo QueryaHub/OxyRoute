@@ -11,7 +11,7 @@ from typing import Any, TypeVar
 from . import _oxyroute
 from .docs_ui import docs_html, normalize_docs_ui
 from .response import Response
-from .router import APIRouter, join_path
+from .router import APIRouter, join_path, normalize_path_params
 
 F = TypeVar("F", bound=Callable[..., Any])
 Dep = Callable[..., Any] | _oxyroute.PyDepends
@@ -713,7 +713,8 @@ class App:
         """
         Register a native RSGI WebSocket handler.
 
-        ``path`` uses the same ``matchit`` syntax as HTTP routes (e.g. ``/ws/:room``).
+        ``path`` uses the same ``matchit`` syntax as HTTP routes (e.g. ``/ws/:room``);
+        FastAPI-style ``/ws/{room}`` is auto-converted (issue #273).
         The handler receives a single :class:`oxyroute.WebSocket` argument; ``await``
         :meth:`oxyroute.WebSocket.accept` once before sending or receiving frames.
 
@@ -728,6 +729,7 @@ class App:
         twice); async handlers are awaited on Granian's loop.
         """
         origins_list = list(allowed_origins) if allowed_origins is not None else None
+        path = normalize_path_params(path)
 
         def wrap(handler: F) -> F:
             self._app.add_websocket_route(path, handler, allowed_origins=origins_list)
@@ -799,6 +801,10 @@ class App:
         rate_limit: str | None = None,
         rate_limit_key: str | None = None,
     ) -> Callable[[F], F]:
+        # Issue #273: accept FastAPI-style ``{param}`` segments everywhere ``:param``
+        # works (this is the earliest common point for decorators, ``include_router``
+        # prefix joins and ``mount``); idempotent for already-converted paths.
+        path = normalize_path_params(path)
         dlist = _norm_dependencies(dependencies)
         extra_params = _norm_extra_openapi_params(parameters, query_params, header_params)
         extra_params_json = json.dumps(extra_params) if extra_params else None

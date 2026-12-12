@@ -4,6 +4,7 @@ Composable sub-routers (issue #46): collect routes, then :meth:`oxyroute.app.App
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Mapping
 from typing import Any, TypeVar
 
@@ -11,6 +12,23 @@ from . import _oxyroute
 
 F = TypeVar("F", bound=Callable[..., Any])
 Dep = Callable[..., Any] | _oxyroute.PyDepends
+
+# FastAPI/Starlette-style path parameter segment: ``{name}`` (issue #273).
+# Braces that do not look like a parameter name (``{}``, ``{1abc}``) are literals
+# for matchit and stay untouched.
+_BRACE_PARAM = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def normalize_path_params(path: str) -> str:
+    """
+    Convert FastAPI/Starlette-style ``{param}`` path segments to matchit's ``:param``
+    syntax so both spellings register identically (issue #273).
+
+    Idempotent: already-converted ``:param`` / ``*rest`` paths pass through unchanged,
+    and literal braces that are not a plain parameter name (``{}``, ``{1abc}``) stay
+    as literals.
+    """
+    return _BRACE_PARAM.sub(r":\1", path)
 
 
 def join_path(prefix: str, path: str) -> str:
@@ -49,6 +67,8 @@ class APIRouter:
         self._routes: list[tuple[str, str, Any, dict[str, Any]]] = []
 
     def _reg(self, method: str, path: str, **opts: Any) -> Callable[[F], F]:
+        path = normalize_path_params(path)
+
         def dec(handler: F) -> F:
             # Drop ``None`` so ``include_router(..., tags=[...])`` defaults are not wiped.
             cleaned = {k: v for k, v in opts.items() if v is not None}
