@@ -58,7 +58,15 @@ The native Rust executor automatically maps and type-checks the following Python
 | `int` | `INT2`, `INT4`, `INT8` (auto-selected) |
 | `float` | `FLOAT4`, `FLOAT8` |
 | `str` | `TEXT`, `VARCHAR`, `CHAR` |
-| `dict` / `list` | `JSON`, `JSONB` |
+| `bytes` / `bytearray` | `BYTEA` |
+| `dict` / `list` | `JSON`, `JSONB` (serialized with `json` semantics) |
+| `datetime.datetime` (naive) | `TIMESTAMP` |
+| `datetime.datetime` (aware) | `TIMESTAMPTZ` (converted to UTC) |
+| `datetime.date` | `DATE` |
+| `uuid.UUID` | `UUID` |
+
+Type matching uses `isinstance` semantics, so subclasses of the types above
+(e.g. `str` enums, `int` subclasses) bind as their base type.
 
 ### Supported Result Decoding Types
 
