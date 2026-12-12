@@ -7,6 +7,22 @@ OxyRoute uses the **[matchit](https://crates.io/crates/matchit) 0.7** style of p
 - `/items/:id`
 - `/users/:user_id/posts/:post_id`
 
+### FastAPI-style `{param}` (auto-converted)
+
+If you are migrating from FastAPI / Starlette, the curly brace syntax works too: path
+parameters written as `{name}` are **silently converted to `:name` at registration
+time** (issue #273), so both spellings below register the identical route:
+
+```python
+@app.get("/items/{item_id}")   # FastAPI style
+@app.get("/items/:item_id")    # OxyRoute / matchit style
+```
+
+The conversion covers every path entry point — `App` decorators, `APIRouter` routes,
+`include_router` prefixes and `mount` — and the OpenAPI document always publishes the
+standard `{name}` form. Braces that are not a plain parameter name (`{}`, `{1abc}`)
+stay literal, and registering both spellings of the same path is a duplicate.
+
 ## HTTP methods
 
 The Python `App` class exposes:
