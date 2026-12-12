@@ -156,6 +156,37 @@ app.include_router(api, prefix="/api/v1")
 `include_router(..., **defaults)` can pass route defaults such as JWT settings or
 dependencies. Per-route options win over defaults.
 
+## Static files
+
+Serve a directory with `StaticFiles` and mount it under a path prefix:
+
+```python
+from oxyroute import App, StaticFiles
+
+app = App()
+app.mount("/static", StaticFiles("static", html=True, max_age=3600))
+```
+
+- `html=True` serves `index.html` for directory paths.
+- `max_age=N` adds `Cache-Control: public, max-age=N`.
+- Path traversal (`..`) and symlink escapes outside the directory return `403` / `404`.
+
+Ordinary responses advertise `Accept-Ranges: bytes`. Single RFC 9110 range
+requests are answered with `206 Partial Content`:
+
+```
+Range: bytes=0-1023     -> first 1024 bytes
+Range: bytes=1024-     -> from byte 1024 to the end
+Range: bytes=-500      -> last 500 bytes
+```
+
+A valid range returns `206` with `Content-Range: bytes start-end/total`,
+`Content-Length`, and `Accept-Ranges: bytes`. Unsatisfiable or malformed ranges
+return `416 Range Not Satisfiable` with `Content-Range: bytes */total`. Multiple
+ranges in one `Range` header are served as a full-body `200` (multi-range
+responses are not implemented yet). On Granian's RSGI transport the slice is
+sent zero-copy via the server's `response_file_range`.
+
 ## Handler parameters
 
 Handlers are called with keyword arguments. OxyRoute only passes values that the
@@ -177,6 +208,7 @@ Common injected names:
 | `form` | `read_form_body=True` | Form fields as `dict[str, str]`. |
 | `files` | Multipart form with file parts | List of dictionaries with `name`, optional `filename`, `content_type`, and `data` bytes. |
 | `body` | Handler asks for raw body and JSON/form modes do not consume it | Raw `bytes`. |
+| `headers` | Handler declares `headers` | Request header map from the RSGI scope (used by `StaticFiles` for `Range`). |
 | `protocol` | Handler declares `protocol` | Underlying RSGI protocol object for advanced flows such as SSE. |
 | `claims` | Route uses `require_jwt=True` and token verifies | Decoded JWT claims object. |
 | Dependency names | Route declares `dependencies=[(...)]` | Return values of dependency factories. |
