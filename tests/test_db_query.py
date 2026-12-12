@@ -1,3 +1,6 @@
+import datetime
+import uuid
+
 import httpx
 import pytest
 from oxyroute import App, DBQuery, Depends
@@ -31,6 +34,48 @@ def test_db_query_constructor_and_attributes():
     # Value error on non-positive chunk_size
     with pytest.raises(ValueError, match="chunk_size must be greater than 0"):
         DBQuery("SELECT 1", chunk_size=0)
+
+
+@pytest.mark.parametrize(
+    "arg",
+    [
+        None,
+        True,
+        42,
+        1.5,
+        "text",
+        b"payload",
+        bytearray(b"payload"),
+        {"key": "value", "n": [1, 2]},
+        [1, 2, 3],
+        datetime.datetime(2024, 1, 1, 12, 30, 45),
+        datetime.datetime(2024, 1, 1, 12, 30, 45, tzinfo=datetime.timezone.utc),
+        datetime.datetime(
+            2024, 1, 1, 12, 30, 45, tzinfo=datetime.timezone(datetime.timedelta(hours=3))
+        ),
+        datetime.date(2024, 1, 1),
+        uuid.UUID("550e8400-e29b-41d4-a716-446655440000"),
+    ],
+    ids=lambda a: type(a).__name__,
+)
+def test_db_query_supported_arg_types(arg):
+    # Every type the Rust bind chain (src/db.rs::bind_py_arg) accepts must survive
+    # DBQuery construction. The downcast/binding itself needs a live pool and is
+    # covered by the cargo unit tests in src/db.rs (CI has no Postgres).
+    q = DBQuery("SELECT $1", (arg,))
+    assert q.args == (arg,)
+
+
+def test_db_query_new_types_via_list_are_coerced_to_tuple():
+    q = DBQuery(
+        "SELECT $1, $2, $3, $4",
+        [b"x", {"a": 1}, datetime.date(2024, 1, 1), uuid.uuid4()],
+    )
+    assert isinstance(q.args, tuple)
+    assert q.args[0] == b"x"
+    assert q.args[1] == {"a": 1}
+    assert q.args[2] == datetime.date(2024, 1, 1)
+    assert isinstance(q.args[3], uuid.UUID)
 
 
 @pytest.mark.anyio
